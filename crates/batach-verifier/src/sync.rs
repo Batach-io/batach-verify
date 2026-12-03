@@ -23,6 +23,9 @@ pub struct SyncState {
     pub admin_key: Option<String>,
     pub service_key: Option<String>,
     pub witnesses: Vec<String>,
+    /// How many witness co-signatures the server required at the last run.
+    #[serde(default)]
+    pub witness_threshold: usize,
     pub size: u64,
     pub root: Option<String>,
 }
@@ -71,13 +74,16 @@ async fn get(http: &reqwest::Client, url: &str) -> Result<reqwest::Response> {
     Ok(r)
 }
 
-/// Run one audit. `pin` keeps the keys seen on the first run and refuses
-/// to continue if the server later presents different ones.
+/// Run one audit. The keys and the witness set seen on an earlier run are
+/// kept, and the audit refuses to continue if the server later presents
+/// different ones. `accept_witness_change` takes a changed witness set, or a
+/// lower number of required co-signatures, on purpose.
 pub async fn sync(
     http: &reqwest::Client,
     base: &str,
     state: &mut SyncState,
     min_threshold: usize,
+    accept_witness_change: bool,
 ) -> Result<SyncReport> {
     let base = base.trim_end_matches('/');
     let mut warnings = Vec::new();
@@ -101,7 +107,8 @@ pub async fn sync(
                 .collect()
         })
         .unwrap_or_default();
-    let threshold = (keys["witness_threshold"].as_u64().unwrap_or(0) as usize).max(min_threshold);
+    let served_threshold = keys["witness_threshold"].as_u64().unwrap_or(0) as usize;
+    let threshold = served_threshold.max(min_threshold);
 
     for (name, pinned, now) in [
         ("log key", &state.log_vkey, &log_vkey),
@@ -116,8 +123,34 @@ pub async fn sync(
             );
         }
     }
-    if !state.witnesses.is_empty() && state.witnesses != witnesses {
-        warnings.push("the witness list changed since the last audit".into());
+    // A saved witness set is kept like the keys. A log that replaces its
+    // witnesses, adds some, or requires fewer co-signatures could otherwise
+    // meet the requirement with keys of its own. The first witnesses of a
+    // log that had none replace nothing.
+    if !state.witnesses.is_empty() {
+        let sorted = |list: &[String]| {
+            let mut list = list.to_vec();
+            list.sort();
+            list
+        };
+        let change = if sorted(&state.witnesses) != sorted(&witnesses) {
+            Some("the server's witness list changed since the last audit".to_string())
+        } else if served_threshold < state.witness_threshold {
+            Some(format!(
+                "the server now requires {served_threshold} witness co-signatures, down from {} at the last audit",
+                state.witness_threshold
+            ))
+        } else {
+            None
+        };
+        if let Some(change) = change {
+            if !accept_witness_change {
+                bail!(
+                    "{change}; investigate, then run again with --accept-witness-change to accept it"
+                );
+            }
+            warnings.push(format!("{change}; accepted"));
+        }
     }
 
     let log = NoteVerifier::from_vkey(&log_vkey).map_err(|e| anyhow!("log vkey: {e}"))?;
@@ -248,6 +281,7 @@ pub async fn sync(
     state.admin_key = Some(admin_key);
     state.service_key = Some(service_key);
     state.witnesses = witnesses;
+    state.witness_threshold = served_threshold;
     state.size = cp.size;
     state.root = Some(B64.encode(cp.root));
     Ok(SyncReport {
@@ -257,4 +291,220 @@ pub async fn sync(
         findings: r.findings().to_vec(),
         warnings,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read, Write};
+    use std::sync::{Arc, Mutex};
+
+    use batach_log::note::{Checkpoint, Cosigner, Note, NoteSigner};
+    use ed25519_dalek::SigningKey;
+    use rand::rngs::OsRng;
+
+    use super::*;
+
+    /// What the test log answers with; a test swaps the keys between runs.
+    struct Served {
+        keys: String,
+        checkpoint: String,
+    }
+
+    /// A log of no entries over HTTP: its keys, its checkpoint and the
+    /// (empty) proof that it still extends itself.
+    fn serve(served: Arc<Mutex<Served>>) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("address");
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut buf = [0u8; 4096];
+                let mut n = 0;
+                while n < buf.len() && !buf[..n].windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut buf[n..]) {
+                        Ok(k) if k > 0 => n += k,
+                        _ => break,
+                    }
+                }
+                let request = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let path = request.split_whitespace().nth(1).unwrap_or("");
+                let body = {
+                    let served = served.lock().expect("served");
+                    match path {
+                        "/log/v1/keys" => Some(served.keys.clone()),
+                        "/log/v1/checkpoint" => Some(served.checkpoint.clone()),
+                        p if p.starts_with("/log/v1/proof/consistency") => {
+                            Some(r#"{"proof":[]}"#.to_string())
+                        }
+                        _ => None,
+                    }
+                };
+                let response = match body {
+                    Some(b) => format!(
+                        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{b}",
+                        b.len()
+                    ),
+                    None => {
+                        "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                            .to_string()
+                    }
+                };
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    fn public_key() -> String {
+        B64.encode(SigningKey::generate(&mut OsRng).verifying_key().to_bytes())
+    }
+
+    fn witness(name: &str) -> Cosigner {
+        Cosigner::new(name, SigningKey::generate(&mut OsRng)).expect("witness")
+    }
+
+    /// A test log with its admin and service keys fixed for its lifetime.
+    struct TestLog {
+        signer: NoteSigner,
+        admin: String,
+        service: String,
+        served: Arc<Mutex<Served>>,
+        url: String,
+    }
+
+    impl TestLog {
+        /// An empty log whose checkpoint every one of `cosigners` co-signed.
+        fn new(cosigners: &[&Cosigner]) -> Self {
+            let signer =
+                NoteSigner::new("log.test/v1", SigningKey::generate(&mut OsRng)).expect("log key");
+            let checkpoint = Checkpoint {
+                origin: "log.test/v1".into(),
+                size: 0,
+                root: MemoryTree::new().root(),
+            };
+            let mut note = Note::new(checkpoint.body()).expect("note");
+            signer.sign(&mut note);
+            for (i, c) in cosigners.iter().enumerate() {
+                c.cosign(&mut note, 1_700_000_000 + i as u64);
+            }
+            let served = Arc::new(Mutex::new(Served {
+                keys: String::new(),
+                checkpoint: note.render(),
+            }));
+            let url = serve(served.clone());
+            Self {
+                signer,
+                admin: public_key(),
+                service: public_key(),
+                served,
+                url,
+            }
+        }
+
+        /// List these witnesses, and require this many co-signatures.
+        fn list(&self, witnesses: &[&Cosigner], threshold: usize) {
+            let witnesses: Vec<_> = witnesses
+                .iter()
+                .map(|w| serde_json::json!({ "vkey": w.verifier().vkey() }))
+                .collect();
+            self.served.lock().expect("served").keys = serde_json::json!({
+                "log_vkey": self.signer.verifier().vkey(),
+                "admin": { "public_key": self.admin },
+                "service": { "public_key": self.service },
+                "witnesses": witnesses,
+                "witness_threshold": threshold,
+            })
+            .to_string();
+        }
+
+        async fn audit(&self, state: &mut SyncState, accept: bool) -> Result<SyncReport> {
+            sync(&reqwest::Client::new(), &self.url, state, 0, accept).await
+        }
+    }
+
+    fn vkeys(witnesses: &[&Cosigner]) -> Vec<String> {
+        witnesses.iter().map(|w| w.verifier().vkey()).collect()
+    }
+
+    #[tokio::test]
+    async fn replaced_witnesses_fail_the_audit_until_they_are_accepted() {
+        let (a, b, c, d) = (witness("a"), witness("b"), witness("c"), witness("d"));
+        // The checkpoint carries valid co-signatures from all four.
+        let log = TestLog::new(&[&a, &b, &c, &d]);
+        let mut state = SyncState::default();
+
+        log.list(&[&a, &b], 2);
+        let first = log.audit(&mut state, false).await.expect("first audit");
+        assert_eq!(first.cosignatures_required, 2);
+        assert_eq!(state.witnesses, vkeys(&[&a, &b]));
+
+        // The log now lists two other witnesses, whose co-signatures are valid.
+        log.list(&[&c, &d], 2);
+        let err = match log.audit(&mut state, false).await {
+            Ok(_) => panic!("replaced witnesses were accepted"),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains("witness list changed"), "{err}");
+        assert_eq!(state.witnesses, vkeys(&[&a, &b]), "the saved list is kept");
+
+        // The person running the audit accepts the new list on purpose.
+        let accepted = log.audit(&mut state, true).await.expect("accepted audit");
+        assert!(accepted.findings.is_empty());
+        assert_eq!(state.witnesses, vkeys(&[&c, &d]));
+        log.audit(&mut state, false).await.expect("later audit");
+    }
+
+    #[tokio::test]
+    async fn an_added_witness_fails_the_audit() {
+        let (a, b, c) = (witness("a"), witness("b"), witness("c"));
+        let log = TestLog::new(&[&a, &b, &c]);
+        let mut state = SyncState::default();
+        log.list(&[&a, &b], 2);
+        log.audit(&mut state, false).await.expect("first audit");
+
+        log.list(&[&a, &b, &c], 2);
+        assert!(log.audit(&mut state, false).await.is_err());
+        assert_eq!(state.witnesses, vkeys(&[&a, &b]));
+    }
+
+    #[tokio::test]
+    async fn fewer_required_co_signatures_fail_the_audit() {
+        let (a, b) = (witness("a"), witness("b"));
+        let log = TestLog::new(&[&a, &b]);
+        let mut state = SyncState::default();
+        log.list(&[&a, &b], 2);
+        log.audit(&mut state, false).await.expect("first audit");
+
+        log.list(&[&a, &b], 1);
+        let err = match log.audit(&mut state, false).await {
+            Ok(_) => panic!("a lower requirement was accepted"),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains("co-signatures"), "{err}");
+
+        let accepted = log.audit(&mut state, true).await.expect("accepted audit");
+        assert_eq!(accepted.cosignatures_required, 1);
+    }
+
+    #[tokio::test]
+    async fn first_witnesses_and_a_reordered_list_pass() {
+        let (a, b) = (witness("a"), witness("b"));
+        let log = TestLog::new(&[&a, &b]);
+        let mut state = SyncState::default();
+
+        // A log with no witnesses yet, as the first audit saw it.
+        log.list(&[], 0);
+        log.audit(&mut state, false)
+            .await
+            .expect("audit without witnesses");
+        assert!(state.witnesses.is_empty());
+
+        // Its first witnesses arrive: nothing saved is replaced.
+        log.list(&[&a, &b], 2);
+        log.audit(&mut state, false).await.expect("first witnesses");
+
+        // The same witnesses in another order are the same list.
+        log.list(&[&b, &a], 2);
+        log.audit(&mut state, false).await.expect("reordered list");
+    }
 }

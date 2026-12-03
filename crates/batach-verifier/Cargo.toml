@@ -2,7 +2,8 @@
 name = "batach-verifier"
 description = "Open-source verifier and monitor: replays the Batach log and checks every signature, proof and rule."
 edition.workspace = true
-version.workspace = true
+# The public tool has its own version: a release of it is tagged v<this>.
+version = "0.1.1"
 publish.workspace = true
 
 [dependencies]

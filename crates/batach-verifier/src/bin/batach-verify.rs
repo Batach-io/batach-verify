@@ -70,6 +70,10 @@ enum Cmd {
         /// server says.
         #[arg(long, default_value_t = 0)]
         min_witnesses: usize,
+        /// Accept a witness list, or a number of required co-signatures,
+        /// that changed since the last run.
+        #[arg(long)]
+        accept_witness_change: bool,
     },
 }
 
@@ -97,6 +101,7 @@ fn main() -> Result<()> {
             url,
             state,
             min_witnesses,
+            accept_witness_change,
         } => {
             let path = std::path::PathBuf::from(&state);
             let mut st = batach_verifier::sync::SyncState::load(&path)?;
@@ -111,6 +116,7 @@ fn main() -> Result<()> {
                 &url,
                 &mut st,
                 min_witnesses,
+                accept_witness_change,
             ))?;
             for w in &report.warnings {
                 println!("warning: {w}");

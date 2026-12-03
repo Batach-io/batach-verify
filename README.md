@@ -59,7 +59,7 @@ OK  94 entries, 8 batches, checkpoint co-signed by at least 0 witness(es), no pr
 
 A run that finds a problem prints each one and ends with a non-zero exit code.
 
-The first run saves the log's keys and the checkpoint it saw in `batach-audit.json`, in the folder you ran it from. Compare `log_vkey` in that file with the log key shown on [batach.io/log](https://batach.io/log). Keep the file. Every later run stops with an error if the server presents different keys, and proves that the log still holds every record from the run before.
+The first run saves the log's keys and the checkpoint it saw in `batach-audit.json`, in the folder you ran it from. Compare `log_vkey` in that file with the log key shown on [batach.io/log](https://batach.io/log). Keep the file. Every later run stops with an error if the server presents different keys, and proves that the log still holds every record from the run before. Once the file holds witnesses, a run also stops if the witness list changes or the log requires fewer co-signatures. The first witnesses of a log that had none are saved without an error.
 
 To keep watch over the log, run the command on a schedule, once a day for example, and raise an alert on a non-zero exit code.
 
@@ -70,6 +70,7 @@ To keep watch over the log, run the command on a schedule, once a day for exampl
 | `--url <address>` | The log to verify. The default is `https://batach.io`. |
 | `--state <file>` | Where to keep the keys and the last checkpoint. The default is `batach-audit.json`. |
 | `--min-witnesses <number>` | Fail unless at least this many witnesses co-signed the checkpoint. |
+| `--accept-witness-change` | Accept a witness list, or a number of required co-signatures, that changed since your last run. Use it after you have found out why it changed. |
 
 A witness is an independent party that co-signs a checkpoint after it has verified that the log only grew. When a run requires no witness co-signature, it prints this warning:
 
