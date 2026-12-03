@@ -43,6 +43,8 @@ With a current stable [Rust](https://www.rust-lang.org/tools/install):
 cargo install --locked --git https://github.com/Batach-io/batach-verify batach-verifier
 ```
 
+Cargo puts the program on your path. Run it as `batach-verify`, without `./`.
+
 ## Verify the log
 
 ```bash
@@ -74,6 +76,8 @@ A witness is an independent party that co-signs a checkpoint after it has verifi
 ```text
 warning: no witness co-signatures are required; a split view would not be detected
 ```
+
+A split view is a log that shows different records to different people. This tool detects one only when witnesses co-sign the checkpoint.
 
 ### Files you already have
 
