@@ -1,0 +1,39 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/batach-core",
+    "crates/batach-log",
+    "crates/batach-verifier",
+]
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+publish = false
+
+[workspace.dependencies]
+batach-core = { path = "crates/batach-core" }
+batach-log = { path = "crates/batach-log" }
+batach-verifier = { path = "crates/batach-verifier" }
+
+anyhow = "1"
+argon2 = "0.5"
+base64 = "0.22"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+clap = { version = "4", features = ["derive"] }
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+rand = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+tokio = { version = "1", features = ["signal", "macros", "rt-multi-thread", "net", "sync", "time"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+unwrap_used = "warn"
+
+[profile.release]
+strip = true

@@ -1,0 +1,18 @@
+[package]
+name = "batach-log"
+description = "Append-only Merkle transparency log: RFC 6962 hashing, inclusion and consistency proofs, C2SP checkpoints, signed notes and witness co-signatures."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[dependencies]
+base64.workspace = true
+ed25519-dalek.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+rand.workspace = true
+
+[lints]
+workspace = true
