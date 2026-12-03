@@ -31,7 +31,7 @@ tar -xzf batach-verify-macos-arm64.tar.gz
 ./batach-verify --version
 ```
 
-On Windows, download the `.zip` file, unpack it and run `batach-verify.exe` in a terminal.
+On Windows, download the `.zip` file and unpack it. Open PowerShell in the unpacked folder and run `.\batach-verify.exe --version`. Where this page says `./batach-verify`, type `.\batach-verify.exe`.
 
 `SHA256SUMS` in each release lists the SHA-256 sum of every file.
 
